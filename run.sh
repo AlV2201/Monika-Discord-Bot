@@ -137,7 +137,11 @@ ensure_venv() {
   if [ -x "$PY" ]; then
     if [ "$FORCE_INSTALL" -eq 1 ] && [ "$MODE" = "run" ]; then
       info "updating dependencies from requirements.txt ..."
-      "$PY" -m pip install --disable-pip-version-check -r "$REQS"
+      # -U matters: without it pip skips already-satisfied unpinned packages,
+      # so yt-dlp (deliberately unpinned in requirements.txt) would never
+      # actually be upgraded — and YouTube only gets fixed in newer releases.
+      # Pinned pins (discord.py, davey, PyNaCl) stay put either way.
+      "$PY" -m pip install --disable-pip-version-check -U -r "$REQS"
       ok "dependencies up to date"
     fi
     return 0

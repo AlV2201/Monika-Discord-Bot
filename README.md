@@ -14,7 +14,7 @@ A locally hosted Discord bot with a **built-in Monika (DDLC) personality** power
 
 **Music** (`cogs/music.py`)
 - Streams YouTube links, playlists, search queries, and Spotify links (Spotify resolves via the free Web API, then plays from YouTube)
-- Per-guild queue with loop modes (Off / Single / Queue), shuffle, and history
+- Per-guild queue with loop modes (Off / Single / Queue), shuffle, `/jump` (skip to a position), `/clear` (with confirmation buttons), and history
 - `/lyrics` posts the current song's lyrics, fetched from [LRCLib](https://lrclib.net) (free, no API key)
 
 **General** (`cogs/help.py`)
@@ -26,10 +26,12 @@ A locally hosted Discord bot with a **built-in Monika (DDLC) personality** power
 | `/join` / `/leave` | Voice channel management |
 | `/pause` / `/resume` | Toggle playback |
 | `/skip` / `/next` | Skip the current track |
-| `/previous` | Replay the previous track |
+| `/previous` | Replay the previous track (the interrupted one goes back on top of the queue) |
 | `/lyrics [title]` | Lyrics for the current song (or any title you pass) |
 | `/queue` | Show the queue |
 | `/remove <index>` | Remove a song from the queue by position |
+| `/jump <index>` | Skip ahead to a queued song by position |
+| `/clear` | Remove every queued song (🗑️/Cancel confirmation buttons) |
 | `/shuffle` | Shuffle the queue |
 | `/loop [mode]` | Off → Single → Queue (omitting `mode` cycles) |
 | `/forget` | Clear the personality's memory of this conversation |
@@ -40,6 +42,7 @@ A locally hosted Discord bot with a **built-in Monika (DDLC) personality** power
 - Python 3.11+ (validated on 3.14)
 - [FFmpeg](https://ffmpeg.org) — all playback (`sudo apt install ffmpeg`)
 - [Deno](https://deno.com) — yt-dlp needs it to solve YouTube's JS challenges (`curl -fsSL https://deno.land/install.sh | sh`)
+- A recent **yt-dlp** — YouTube breaks it constantly (new player scripts), and the fix only lands in a newer release. `./run.sh --install` upgrades it; treat it like a security patch.
 - [Ollama](https://ollama.com) — the personality's LLM (`ollama pull llama3.2`)
 - A Discord bot token with **Message Content Intent** and **Voice States Intent** enabled in the [Developer Portal](https://discord.com/developers/applications)
 - *(Optional)* Spotify API credentials — free tier is enough; no Spotify Premium needed
@@ -118,7 +121,7 @@ Personal-Discord-Bot/
 │   ├── cogs/
 │   │   ├── personality.py  # Ollama chat listener + /forget
 │   │   ├── help.py         # /help: command index + GitHub link button
-│   │   └── music.py        # voice connection, queue, 11 slash commands
+│   │   └── music.py        # voice connection, queue, 15 slash commands
 │   └── utils/
 │       ├── audio_source.py # yt-dlp extraction + FFmpeg streaming
 │       ├── lyrics.py       # LRCLib lyrics lookup (title parsing + scoring)
@@ -130,6 +133,9 @@ Personal-Discord-Bot/
 
 **Bot joins voice, glows green, but nobody hears it**
 Discord's DAVE end-to-end encryption silently breaks when `davey` 0.2.0 is paired with `discord.py` 2.7.x: the handshake completes but the MLS keys are never installed, so the server can't decrypt the bot's frames. `requirements.txt` pins `davey==0.1.7` for exactly this reason — **don't upgrade `discord.py` and `davey` independently of each other**. `./run.sh --check` verifies the pairing.
+
+**`❌ No playable results for: ytsearch1:…` (it used to work)**
+yt-dlp runs with `ignoreerrors=True` so one broken entry can't kill a playlist — but that also means *every* per-entry failure (bot check, unsolved JS challenge, network hiccup) becomes a `None` entry that gets silently dropped, and all you see is this generic message. The real reason was printed on the line **just above** the `❌` in the console as `ERROR: [youtube] …`, and the bot now appends it to its own reply too (`… — yt-dlp said: …`). Most often it's a YouTube player rollout that broke the challenge solver, which only a newer yt-dlp fixes — so run `./run.sh --install` (or `.venv/bin/pip install -U 'yt-dlp[default]'`) and restart. If it says *"Sign in to confirm you're not a bot"* instead, see the entry above about cookies.
 
 **YouTube: "Sign in to confirm you're not a bot" or format errors**
 Install Deno (yt-dlp's JS challenge solver), keep yt-dlp current (`./run.sh --install`), and if it persists set `YTDLP_COOKIES_FROM_BROWSER=firefox` or export cookies to a file for `YTDLP_COOKIES_FILE`.

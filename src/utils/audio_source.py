@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import shlex
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -33,6 +34,58 @@ except Exception:  # pragma: no cover — yt-dlp internals moved
     INNERTUBE_CLIENTS = {}
 
 log = logging.getLogger(__name__)
+
+# yt-dlp colourises "ERROR: …" when stderr is a tty; strip those back out so
+# the message we show in Discord is plain text.
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+class _YtdlpErrorLog:
+    """Collects yt-dlp's own console messages for a single extraction.
+
+    ``ignoreerrors=True`` (see :data:`YTDL_OPTIONS`) is what keeps one broken
+    entry from killing a playlist — but it also turns every per-entry failure
+    (bot check, missing format, JS challenge, network hiccup) into a ``None``
+    entry that :func:`_collect_tracks` silently drops, so callers only ever
+    see a generic "No playable results for: …".
+
+    yt-dlp reports the real reason through ``report_error`` → ``to_stderr``,
+    which writes to ``params['logger'].error`` when a custom logger is passed
+    (``YoutubeDL.to_stderr``). This class is that logger, and it keeps the
+    messages around so they can be appended to our own error text.
+    """
+
+    def __init__(self) -> None:
+        self.errors: list[str] = []
+
+    def debug(self, msg: str) -> None:
+        log.debug("yt-dlp: %s", msg)
+
+    def info(self, msg: str) -> None:
+        log.debug("yt-dlp: %s", msg)
+
+    def warning(self, msg: str) -> None:
+        log.warning("yt-dlp: %s", msg)
+
+    def error(self, msg: str) -> None:
+        self.errors.append(msg)
+        log.error("yt-dlp: %s", msg)
+
+    def detail(self) -> str:
+        """Last captured yt-dlp error, or ``""`` if it never reported one."""
+        for msg in reversed(self.errors):
+            text = _ANSI_RE.sub("", msg).strip()
+            if text:
+                return text[-300:]
+        return ""
+
+
+def _with_ytdlp_detail(message: str, collector: _YtdlpErrorLog) -> str:
+    """Append yt-dlp's own explanation to a generic failure message."""
+    reason = collector.detail()
+    if not reason:
+        return message
+    return f"{message} — yt-dlp said: {reason}"
 
 # Stability options for streaming remote media.
 # FFmpeg needs reconnect hardening for long HTTP streams, and a sane
@@ -235,6 +288,8 @@ def _extract_tracks_sync(query: str) -> list[Track]:
         raise ExtractionError("Empty query.")
 
     opts = dict(YTDL_OPTIONS)
+    collector = _YtdlpErrorLog()
+    opts["logger"] = collector        # keep the real ERROR lines (see class doc)
     if _is_url(query):
         if _is_playlist_url(query):
             opts["noplaylist"] = False
@@ -250,11 +305,15 @@ def _extract_tracks_sync(query: str) -> list[Track]:
         raise ExtractionError(str(exc)) from exc
 
     if info is None:
-        raise ExtractionError(f"Nothing found for: {query}")
+        raise ExtractionError(
+            _with_ytdlp_detail(f"Nothing found for: {query}", collector)
+        )
 
     tracks = _collect_tracks(info)
     if not tracks:
-        raise ExtractionError(f"No playable results for: {query}")
+        raise ExtractionError(
+            _with_ytdlp_detail(f"No playable results for: {query}", collector)
+        )
     log.info("Extracted %d track(s) for %r", len(tracks), query)
     return tracks
 
@@ -336,6 +395,8 @@ def _extract_stream_sync(
     """One extraction attempt, optionally pinned to a single player client."""
     opts = dict(YTDL_OPTIONS)
     opts["noplaylist"] = True
+    collector = _YtdlpErrorLog()
+    opts["logger"] = collector        # keep the real ERROR lines (see class doc)
     if player_client:
         opts["extractor_args"] = {"youtube": {"player_client": [player_client]}}
         if not _client_accepts_cookies(player_client):
@@ -355,18 +416,26 @@ def _extract_stream_sync(
     scope = f" with player client {player_client!r}" if player_client else ""
     if not info:
         raise ExtractionError(
-            f"Could not resolve stream{scope}: {webpage_url}"
+            _with_ytdlp_detail(
+                f"Could not resolve stream{scope}: {webpage_url}", collector
+            )
         )
     if info.get("entries") is not None:
         info = next((e for e in info["entries"] if e), None)
         if not info:
             raise ExtractionError(
-                f"Could not resolve stream{scope}: {webpage_url}"
+                _with_ytdlp_detail(
+                    f"Could not resolve stream{scope}: {webpage_url}", collector
+                )
             )
 
     stream_url = _pick_stream_url(info)
     if not stream_url:
-        raise ExtractionError(f"No audio stream found{scope}: {webpage_url}")
+        raise ExtractionError(
+            _with_ytdlp_detail(
+                f"No audio stream found{scope}: {webpage_url}", collector
+            )
+        )
     return Stream(
         url=stream_url,
         duration=info.get("duration"),

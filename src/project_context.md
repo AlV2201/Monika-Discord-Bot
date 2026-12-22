@@ -48,6 +48,7 @@ discord-bot/
 
 * Uses `yt-dlp` to extract direct audio streams (`format: bestaudio/best`) without saving files to disk.
 * Resolves every stream through `YOUTUBE_PLAYER_CLIENTS` (`visionos` → `android` → yt-dlp's defaults) and Range-probes the signed URL before playback: without a PO token provider some clients hand out URLs that YouTube answers with HTTP 403, and probing drops those candidates instead of letting FFmpeg die on them.
+* Passes a capturing logger (`_YtdlpErrorLog`) into every extraction. yt-dlp runs with `ignoreerrors=True`, so a per-entry failure becomes a `None` entry that `_collect_tracks` silently drops and only a generic "No playable results" would survive — the captured `ERROR:` line is appended to that message (`… — yt-dlp said: …`) so the real cause (bot check, stale challenge solver, missing format) reaches the user, not just the console.
 * Standard `FFmpegPCMAudio` options for stability:
 `-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5`, plus the headers yt-dlp extracted with (`-user_agent`, Referer, …).
 * Handles single YouTube links, YouTube search queries (`ytsearch:`), and YouTube playlist URLs.
@@ -65,9 +66,11 @@ discord-bot/
 * `/play <query_or_url>`: Accepts YouTube URLs, Spotify URLs, or search text. Enqueues item(s) and starts playback if idle.
 * `/pause` / `/resume`: Toggles audio state.
 * `/skip` / `/next`: Stops current track to trigger the next track in queue.
-* `/previous`: Replays the previously finished track from a stored history stack.
+* `/previous`: Replays the previously finished track from a stored history stack; the track that was playing is pushed back onto the **top of the queue** (it is never dropped).
 * `/lyrics [title]`: Posts lyrics for the current track (LRCLib, no API key); with `title`, looks up that song instead.
 * `/queue`: Formats and sends an Embed list of upcoming songs.
 * `/shuffle`: Shuffles items in the current queue list.
 * `/remove <index>`: Removes the track at the given 1-based queue position (same numbering as `/queue`).
+* `/jump <index>`: Skips ahead — drops the tracks before `index` and plays that one (current track goes to history like `/skip`).
+* `/clear`: Empties the queue after a button confirmation (only the invoker can confirm; the current track keeps playing).
 * `/loop`: Toggles looping mode (Off / Single Song / Queue).

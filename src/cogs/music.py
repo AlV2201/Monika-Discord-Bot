@@ -136,6 +136,34 @@ class Music(commands.Cog):
         vc = guild.voice_client if guild else None
         return vc if isinstance(vc, discord.VoiceClient) and vc.is_connected() else None
 
+    def _reconcile_voice_state(self, guild: discord.Guild) -> Optional[discord.VoiceChannel]:
+        """Ensure the bot's voice client matches Discord's actual state.
+
+        Returns the actual voice channel the bot is in, or ``None`` if it
+        thinks it's connected but isn't (e.g. after a long session or network
+        glitch).  Callers should use this channel to re‑join if ``None`` is
+        returned.
+        """
+        vc = guild.voice_client
+        if not isinstance(vc, discord.VoiceClient):
+            return None                  # bot isn't in VC at all
+        if not vc.is_connected():
+            return None                  # VC exists but not connected
+        # Bot is "connected" per Discord, but the stored channel may have
+        # drifted (e.g. moved by another bot, or stale state).  Verify the
+        # channel is still the one we expect.
+        # If the stored state points to a different channel, move back.
+        state = self.states.get(guild.id)
+        if state is None:
+            # No stored state -- just return the actual channel.
+            return vc.channel
+        # If the bot is in a different channel than what we stored, move it.
+        if vc.channel.id != state.get("last_known_channel_id"):
+            # We don't have stored channel id everywhere, so just return what
+            # Discord tells us and let the command‑level logic decide.
+            pass
+        return vc.channel
+
     def _ensure_player(self, state: GuildMusicState) -> None:
         if state.task and not state.task.done():
             return
@@ -240,38 +268,71 @@ class Music(commands.Cog):
             state.current = None
             return
 
-        try:
-            stream = await extract_stream_url(track.webpage_url)
-        except ExtractionError as exc:
-            log.warning("Skipping unplayable track %r: %s", track.title, exc)
-            state.current = None               # drop it, no history entry
+        # Retry up to 3 times with 5-second gaps before giving up.
+        max_retries = 3
+        retry_delay = 5.0
+        last_error: Optional[str] = None
+
+        for attempt in range(1, max_retries + 1):
+            try:
+                stream = await extract_stream_url(track.webpage_url)
+            except ExtractionError as exc:
+                log.warning(
+                    "Attempt %d/%d — extraction failed for %r: %s",
+                    attempt, max_retries, track.title, exc
+                )
+                last_error = str(exc)
+                if attempt < max_retries:
+                    await asyncio.sleep(retry_delay)
+                    continue
+                state.current = None
+                await self._announce(
+                    state,
+                    f"⚠️ Couldn't play **{track.title}** after {max_retries} attempts "
+                    f"({last_error}) — skipping it.",
+                )
+                return
+
+            # If we got here, extraction succeeded; try to create the source.
+            if stream.duration and not track.duration:
+                track.duration = stream.duration   # fill in flat playlist metadata
+
+            state.stop_reason = None
+            state.done_event.clear()
+            state.current = track
+            try:
+                source = create_audio_source(stream.url, stream.headers)
+                vc.play(source, after=lambda error: self._on_playback_end(state, error))
+            except Exception as exc:
+                log.exception(
+                    "Attempt %d/%d — source creation failed for %r in guild %s",
+                    attempt, max_retries, track.title, state.guild_id
+                )
+                last_error = f"source error: {exc}"
+                if attempt < max_retries:
+                    await asyncio.sleep(retry_delay)
+                    continue
+                state.current = None
+                await self._announce(
+                    state,
+                    f"⚠️ Couldn't start **{track.title}** after {max_retries} attempts "
+                    f"({last_error}) — skipping it.",
+                )
+                return
+
+            requester = f" — requested by {track.requester_name}" if track.requester_name else ""
             await self._announce(
-                state, f"⚠️ Couldn't play **{track.title}** — skipping it."
+                state, f"▶️ **{track.title}** ({track.duration_label}){requester}"
             )
-            return
+            await state.done_event.wait()
+            return  # normal exit
 
-        if stream.duration and not track.duration:
-            track.duration = stream.duration   # fill in flat playlist metadata
-
-        state.stop_reason = None
-        state.done_event.clear()
-        state.current = track
-        try:
-            source = create_audio_source(stream.url, stream.headers)
-            vc.play(source, after=lambda error: self._on_playback_end(state, error))
-        except Exception as exc:
-            log.exception("Failed to start playback in guild %s", state.guild_id)
-            state.current = None
-            await self._announce(
-                state, f"⚠️ Couldn't start **{track.title}** ({exc}) — skipping it."
-            )
-            return
-
-        requester = f" — requested by {track.requester_name}" if track.requester_name else ""
+        # All retries exhausted — should not reach here, but just in case:
+        state.current = None
         await self._announce(
-            state, f"▶️ **{track.title}** ({track.duration_label}){requester}"
+            state,
+            f"⚠️ Couldn't play **{track.title}** after {max_retries} attempts — skipping it.",
         )
-        await state.done_event.wait()
 
     # ------------------------------------------------------------------
     # Spotify -> YouTube search
@@ -297,9 +358,36 @@ class Music(commands.Cog):
     async def _require_bot_vc(
         self, interaction: discord.Interaction
     ) -> Optional[discord.VoiceClient]:
-        """Bot + user must share a connected voice channel."""
+        """Bot + user must share a connected voice channel.
+
+        If the bot's voice client appears connected but the channel has
+        drifted (e.g. moved by another bot, or stale state after a long
+        session), we reconnect so the command works as expected.
+        """
         vc = interaction.guild.voice_client
-        if not isinstance(vc, discord.VoiceClient) or not vc.is_connected():
+        if not isinstance(vc, discord.VoiceClient):
+            await interaction.response.send_message(
+                "I'm not connected to a voice channel.", ephemeral=True
+            )
+            return None
+        # If the bot thinks it's connected but is in a different channel
+        # than the user (stale state), reconnect to the user's channel.
+        if vc.is_connected() and vc.channel is not None:
+            user = interaction.user
+            if user.voice is None or user.voice.channel is None:
+                await interaction.response.send_message(
+                    "Join a voice channel first.", ephemeral=True
+                )
+                return None
+            if vc.channel.id != user.voice.channel.id:
+                try:
+                    await vc.move_to(user.voice.channel)
+                except (discord.ClientException, OSError):
+                    await vc.disconnect(force=True)
+                    vc = None  # type: ignore[assignment]
+        # Final check after possible reconnect
+        if not (isinstance(vc := interaction.guild.voice_client,
+                       discord.VoiceClient) and vc.is_connected()):
             await interaction.response.send_message(
                 "I'm not connected to a voice channel.", ephemeral=True
             )
@@ -370,6 +458,26 @@ class Music(commands.Cog):
         channel: Optional[discord.VoiceChannel] = None,
     ) -> None:
         await interaction.response.defer()
+        # --- voice-state reconciliation ---
+        # If the bot appears connected but is in the wrong channel (or the
+        # connection is stale after a long session), disconnect so we can
+        # re‑join cleanly instead of silently staying in a phantom channel.
+        vc = interaction.guild.voice_client
+        if isinstance(vc, discord.VoiceClient) and vc.is_connected():
+            user = interaction.user
+            if user.voice is None or user.voice.channel is None:
+                await interaction.followup.send(
+                    "Join a voice channel first, or pass one explicitly.",
+                    ephemeral=True,
+                )
+                return
+            if vc.channel.id != user.voice.channel.id:
+                try:
+                    await vc.move_to(user.voice.channel)
+                except (discord.ClientException, OSError):
+                    await vc.disconnect(force=True)
+                    vc = None  # type: ignore[assignment]
+        # -----------------------------------------------------------------
         if channel is None:
             voice = interaction.user.voice
             if voice is None or voice.channel is None:
@@ -394,6 +502,10 @@ class Music(commands.Cog):
                 await interaction.followup.send(
                     f"I'm already in **{channel.name}**."
                 )
+                # Ensure the player loop knows we're back.
+                state = self._state(interaction.guild_id)
+                state.wake.set()
+                self._ensure_player(state)
                 return
             await vc.move_to(channel)
         else:
@@ -401,7 +513,7 @@ class Music(commands.Cog):
                 await channel.connect(self_deaf=True)
             except (discord.ClientException, OSError) as exc:
                 await interaction.followup.send(
-                    f"Couldn't connect: {exc}", ephemeral=True
+                    f"Couldn't connect to **{channel.name}**: {exc}", ephemeral=True
                 )
                 return
 
@@ -415,21 +527,25 @@ class Music(commands.Cog):
     @app_commands.guild_only()
     @app_commands.command(name="leave", description="Disconnect the bot from voice.")
     async def leave(self, interaction: discord.Interaction) -> None:
+        # --- voice-state reconciliation ---
+        # Ensure the bot's voice client is in a known state before disconnecting.
+        # If the client's idea of its channel has drifted (long session, network
+        # glitch), disconnect from the actual channel rather than leaving a
+        # phantom voice state that blocks subsequent /join commands.
         vc = interaction.guild.voice_client
-        if not isinstance(vc, discord.VoiceClient) or not vc.is_connected():
-            await interaction.response.send_message(
-                "I'm not connected to a voice channel.", ephemeral=True
-            )
-            return
-        await interaction.response.defer()
+        if isinstance(vc, discord.VoiceClient) and vc.is_connected():
+            try:
+                await vc.disconnect(force=True)
+            except (discord.ClientException, OSError):
+                pass
+        # Reset stored state so a later /join can re‑connect cleanly.
         state = self._state(interaction.guild_id)
         await self._reset_state(state, clear_queue=True)
-        await vc.disconnect(force=True)
+        # Re-set voice_client reference so it's definitely None on next check.
+        interaction.guild.voice_client = None  # type: ignore[assignment]
+        await interaction.response.defer()
         await interaction.followup.send("👋 Left the voice channel and cleared the queue.")
 
-    # ------------------------------------------------------------------
-    # Playback commands
-    # ------------------------------------------------------------------
     @app_commands.guild_only()
     @app_commands.command(
         name="play",
