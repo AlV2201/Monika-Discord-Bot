@@ -84,11 +84,12 @@ class GuildMusicState:
     current: Optional[Track] = None
     loop: LoopMode = LoopMode.OFF
     announce: Optional[discord.abc.Messageable] = None
+    volume: float = 1.0             # 0.0 – 2.0 (set by /volume)
 
     # Cross-thread signalling for the player loop.
     wake: asyncio.Event = field(default_factory=asyncio.Event)
     done_event: asyncio.Event = field(default_factory=asyncio.Event)
-    stop_reason: Optional[str] = None       # set to "skip" before vc.stop()
+    stop_reason: Optional[str] = None       # set to "skip" before stopping playback
     pending: Optional[Track] = None         # set by /previous
     task: Optional[asyncio.Task] = None
 
@@ -101,6 +102,11 @@ class Music(commands.Cog):
         self.states: Dict[int, GuildMusicState] = {}
         self.spotify = SpotifyHelper()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
+        # Reference-counted playback hold used by voice-command TTS confirmations:
+        # while held, the current player stays paused and no new track starts.
+        self._tts_holds: Dict[int, int] = {}
+        self._tts_idle: Dict[int, asyncio.Event] = {}
+        self._tts_resume_player: Dict[int, object] = {}
 
     async def cog_load(self) -> None:
         self._loop = asyncio.get_running_loop()
@@ -135,6 +141,66 @@ class Music(commands.Cog):
         guild = self.bot.get_guild(state.guild_id)
         vc = guild.voice_client if guild else None
         return vc if isinstance(vc, discord.VoiceClient) and vc.is_connected() else None
+
+    def hold_for_tts(self, guild_id: int) -> None:
+        """Pause music and defer new playback until matching ``release_for_tts``."""
+        if self._tts_holds.get(guild_id, 0) == 0:
+            event = asyncio.Event()
+            self._tts_idle[guild_id] = event
+            state = self.states.get(guild_id)
+            vc = self._voice(state) if state else None
+            self._tts_resume_player[guild_id] = (
+                getattr(vc, "_player", None)
+                if vc is not None and vc.is_playing()
+                else None
+            )
+            if vc is not None and vc.is_playing():
+                vc.pause()
+        self._tts_holds[guild_id] = self._tts_holds.get(guild_id, 0) + 1
+
+    def release_for_tts(self, guild_id: int) -> None:
+        """Release one TTS hold; resume music once no holds remain."""
+        remaining = self._tts_holds.get(guild_id, 0) - 1
+        if remaining > 0:
+            self._tts_holds[guild_id] = remaining
+            return
+        self._tts_holds[guild_id] = 0
+        player = self._tts_resume_player.pop(guild_id, None)
+        state = self.states.get(guild_id)
+        vc = self._voice(state) if state else None
+        if (
+            player is not None
+            and vc is not None
+            and getattr(vc, "_player", None) is player
+            and getattr(player, "is_paused", lambda: False)()
+        ):
+            try:
+                player.resume()  # type: ignore[attr-defined]
+            except Exception:
+                pass
+        event = self._tts_idle.get(guild_id)
+        if event is not None:
+            event.set()
+
+    async def wait_for_tts(self, guild_id: int) -> None:
+        """Used by the player loop so a new track never talks over TTS."""
+        if self._tts_holds.get(guild_id, 0) > 0:
+            event = self._tts_idle.get(guild_id)
+            if event is not None:
+                await event.wait()
+
+    @staticmethod
+    def _stop_playback(vc: discord.VoiceClient) -> None:
+        """Stop only the audio player — never the voice-recv listener.
+
+        ``VoiceRecvClient.stop()`` also calls ``stop_listening()``, which would
+        permanently kill wake-word capture on /skip, /stop, /previous, etc.
+        """
+        stop_playing = getattr(vc, "stop_playing", None)
+        if stop_playing is not None:
+            stop_playing()
+        else:
+            vc.stop()
 
     def _reconcile_voice_state(self, guild: discord.Guild) -> Optional[discord.VoiceChannel]:
         """Ensure the bot's voice client matches Discord's actual state.
@@ -189,6 +255,11 @@ class Music(commands.Cog):
         state.cycle.clear()
         state.wake.clear()
         state.done_event.clear()
+        self._tts_holds.pop(state.guild_id, None)
+        self._tts_resume_player.pop(state.guild_id, None)
+        idle = self._tts_idle.pop(state.guild_id, None)
+        if idle is not None:
+            idle.set()
         if clear_queue:
             state.queue.clear()
             state.history.clear()
@@ -260,7 +331,7 @@ class Music(commands.Cog):
         finally:
             vc = self._voice(state)
             if vc and (vc.is_playing() or vc.is_paused()):
-                vc.stop()
+                self._stop_playback(vc)
 
     async def _play(self, state: GuildMusicState, track: Track) -> None:
         vc = self._voice(state)
@@ -301,7 +372,11 @@ class Music(commands.Cog):
             state.done_event.clear()
             state.current = track
             try:
-                source = create_audio_source(stream.url, stream.headers)
+                source = discord.PCMVolumeTransformer(
+                    create_audio_source(stream.url, stream.headers), volume=state.volume
+                )
+                # Never start the next track while a voice confirmation is speaking.
+                await self.wait_for_tts(state.guild_id)
                 vc.play(source, after=lambda error: self._on_playback_end(state, error))
             except Exception as exc:
                 log.exception(
@@ -438,7 +513,13 @@ class Music(commands.Cog):
                 await vc.move_to(channel)
         else:
             try:
-                await channel.connect(self_deaf=True)
+                connect_kwargs = {"self_deaf": False}
+                try:
+                    from discord.ext import voice_recv  # type: ignore
+                    connect_kwargs["cls"] = voice_recv.VoiceRecvClient
+                except Exception:
+                    pass
+                await channel.connect(**connect_kwargs)
             except (discord.ClientException, OSError) as exc:
                 await interaction.followup.send(
                     f"Couldn't connect to **{channel.name}**: {exc}", ephemeral=True
@@ -510,7 +591,13 @@ class Music(commands.Cog):
             await vc.move_to(channel)
         else:
             try:
-                await channel.connect(self_deaf=True)
+                connect_kwargs = {"self_deaf": False}
+                try:
+                    from discord.ext import voice_recv  # type: ignore
+                    connect_kwargs["cls"] = voice_recv.VoiceRecvClient
+                except Exception:
+                    pass
+                await channel.connect(**connect_kwargs)
             except (discord.ClientException, OSError) as exc:
                 await interaction.followup.send(
                     f"Couldn't connect to **{channel.name}**: {exc}", ephemeral=True
@@ -604,6 +691,29 @@ class Music(commands.Cog):
         await interaction.followup.send(embed=embed)
 
     @app_commands.guild_only()
+    @app_commands.command(name="volume", description="Show or set music playback volume (0–200%).")
+    @app_commands.describe(level="Volume percentage (0–200); omit to show current volume")
+    async def volume(self, interaction: discord.Interaction, level: Optional[int] = None) -> None:
+        state = self._state(interaction.guild_id)
+        if level is None:
+            await interaction.response.send_message(
+                f"🔊 Current volume: **{round(state.volume * 100)}%** "
+                "(voice confirmations are boosted above music volume).",
+                ephemeral=True,
+            )
+            return
+        if not 0 <= level <= 200:
+            await interaction.response.send_message(
+                "Volume must be between **0** and **200**%.", ephemeral=True
+            )
+            return
+        state.volume = level / 100.0
+        vc = self._voice(state)
+        if vc is not None and isinstance(vc.source, discord.PCMVolumeTransformer):
+            vc.source.volume = state.volume
+        await interaction.response.send_message(f"🔊 Volume set to **{level}%**.", ephemeral=True)
+
+    @app_commands.guild_only()
     @app_commands.command(name="pause", description="Pause playback.")
     async def pause(self, interaction: discord.Interaction) -> None:
         vc = await self._require_bot_vc(interaction)
@@ -648,7 +758,7 @@ class Music(commands.Cog):
         state = self._state(interaction.guild_id)
         skipped = state.current
         state.stop_reason = "skip"
-        vc.stop()                               # wakes the player loop
+        self._stop_playback(vc)                               # wakes the player loop
         title = skipped.title if skipped else "track"
         await interaction.response.send_message(f"⏭ Skipped **{title}**.")
 
@@ -683,7 +793,7 @@ class Music(commands.Cog):
         previous_track = state.history.pop()
         state.pending = previous_track          # current track is intentionally dropped
         if vc.is_playing() or vc.is_paused():
-            vc.stop()                           # done_event -> loop picks up pending
+            self._stop_playback(vc)                           # done_event -> loop picks up pending
         else:
             state.done_event.set()
         await interaction.response.send_message(f"⏮ Playing **{previous_track.title}**.")
@@ -908,6 +1018,71 @@ class Music(commands.Cog):
         state.loop = LoopMode(mode)
         state.cycle.clear()                     # start the loop cycle fresh
         await interaction.response.send_message(f"🔁 Loop mode: **{state.loop.label}**.")
+
+    # ------------------------------------------------------------------
+    # Voice-command execution (called from VoiceCommandsCog)
+    # ------------------------------------------------------------------
+    async def execute_voice_command(
+        self,
+        guild_id: int,
+        channel: discord.VoiceChannel,
+        command: str,
+        args: Optional[dict] = None,
+    ) -> None:
+        """Run a music action triggered by a recognized voice command."""
+        args = args or {}
+        state = self._state(guild_id)
+        vc = self._voice(state)
+
+        if command == "play":
+            query = args.get("query")
+            if not query:
+                return
+            if is_spotify_url(query):
+                result = await self.spotify.resolve(query)
+                tracks = await self._spotify_to_tracks(result.items)
+            else:
+                tracks = await extract_tracks(query)
+            if not tracks:
+                return
+            for track in tracks:
+                track.requester_name = "Voice"
+            state.queue.extend(tracks)
+            state.wake.set()
+            self._ensure_player(state)
+            await self._announce(state, f"🗣 Added to queue: {tracks[0].title}")
+        elif command == "pause":
+            if vc is not None and vc.is_playing():
+                vc.pause()
+        elif command == "resume":
+            if vc is not None and vc.is_paused():
+                vc.resume()
+        elif command == "skip" or command == "next":
+            state.stop_reason = "skip"
+            if vc is not None:
+                self._stop_playback(vc)
+        elif command == "stop":
+            state.queue.clear()
+            state.cycle.clear()
+            state.stop_reason = "stop"
+            state.pending = None
+            if vc is not None:
+                self._stop_playback(vc)
+        elif command == "queue":
+            lines = []
+            if state.current is not None:
+                lines.append(f"Now: **{state.current.title}**")
+            for i, t in enumerate(list(state.queue)[:10], 1):
+                lines.append(f"{i}. {t.title}")
+            await self._announce(
+                state,
+                "**Queue**\n" + ("\n".join(lines) if lines else "Empty."),
+            )
+        elif command == "loop":
+            order = [LoopMode.OFF, LoopMode.SINGLE, LoopMode.QUEUE]
+            state.loop = order[(order.index(state.loop) + 1) % len(order)]
+            state.cycle.clear()
+            await self._announce(state, f"🔁 Loop mode: **{state.loop.label}**.")
 
     # ------------------------------------------------------------------
     # Voice-state housekeeping

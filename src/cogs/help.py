@@ -36,9 +36,18 @@ CATEGORIES: Dict[str, Tuple[int, str, str]] = {
         "looping. Accepts YouTube links & playlists, `ytsearch:` queries, "
         "plain text, and Spotify links.",
     ),
-    "General": (2, "ℹ️", ""),
+    "VoiceCommandsCog": (
+        2,
+        "🗣️",
+        "Say \"Hey Monika\" in voice chat to control music hands-free "
+        "(Whisper STT + gTTS confirmations). Configure with /voice_command.",
+    ),
+    "General": (3, "ℹ️", ""),
 }
 DEFAULT_CATEGORY = (99, "⚙️", "")
+
+# Optional display names for cog keys that are internal class names.
+LABELS: Dict[str, str] = {"VoiceCommandsCog": "Voice Commands"}
 
 
 def _category_of(command: app_commands.Command) -> str:
@@ -73,12 +82,17 @@ def _chunk(lines: Sequence[str], limit: int) -> List[str]:
 def _build_listing(bot: commands.Bot) -> List[Tuple[str, str]]:
     """Return ``(field name, field value)`` pairs grouped by owning cog."""
     grouped: Dict[str, List[Tuple[str, str]]] = {}
+    def _collect(command: app_commands.Command | app_commands.Group, parts: List[str]) -> None:
+        if isinstance(command, app_commands.Group):
+            for child in command.commands:
+                _collect(child, parts + [command.name])
+        elif isinstance(command, app_commands.Command):
+            grouped.setdefault(_category_of(command), []).append(
+                ("/" + " ".join(parts + [command.name]), command.description or "No description.")
+            )
+
     for command in bot.tree.get_commands():
-        if not isinstance(command, app_commands.Command):
-            continue  # context menus / groups have nothing useful to list
-        grouped.setdefault(_category_of(command), []).append(
-            (f"/{command.name}", command.description or "No description.")
-        )
+        _collect(command, [])
 
     fields: List[Tuple[str, str]] = []
     labels = sorted(
@@ -94,7 +108,8 @@ def _build_listing(bot: commands.Bot) -> List[Tuple[str, str]]:
         for index, chunk in enumerate(chunks):
             value = f"{blurb}\n\n{chunk}" if blurb and index == 0 else chunk
             suffix = f" ({index + 1})" if len(chunks) > 1 else ""
-            fields.append((f"{emoji} {label}{suffix}", value))
+            title = LABELS.get(label, label)
+            fields.append((f"{emoji} {title}{suffix}", value))
     return fields
 
 

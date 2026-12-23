@@ -16,6 +16,14 @@ A locally hosted Discord bot with a **built-in Monika (DDLC) personality** power
 - Streams YouTube links, playlists, search queries, and Spotify links (Spotify resolves via the free Web API, then plays from YouTube)
 - Per-guild queue with loop modes (Off / Single / Queue), shuffle, `/jump` (skip to a position), `/clear` (with confirmation buttons), and history
 - `/lyrics` posts the current song's lyrics, fetched from [LRCLib](https://lrclib.net) (free, no API key)
+- `/volume [0–200]` shows or sets music volume; spoken voice-command confirmations are boosted above the music level
+
+**Voice commands** (`cogs/voice_commands.py`)
+- Say "Hey Monika" (or a configured wake word) in voice chat to control music hands-free: play, pause, skip, stop, queue, loop
+- On-device speech-to-text via `faster-whisper`, plus gTTS spoken confirmations ("Yes?", "Paused.", "Playing …") while music pauses and resumes automatically
+- Per-guild wake word, STT language/model, and custom phrase → command mappings via `/voice_command add_command`
+- `/voice_command debug` shows a live in-channel feed of every Whisper wake-word transcription and its fuzzy-match score, so you can see exactly what it hears (e.g. `"hey monica"` vs `"hi mon ica"`); optional `threshold` (0.5–1.0, default 0.8), `noise_threshold` (RMS gate, default 600) and `tts_gain` (dB boost, default 12) tune matching, background-noise rejection, and spoken confirmation loudness
+- Requires `discord-ext-voice-recv` (installed from `src/requirements.txt`) for voice capture; the first wake-word check downloads the chosen Whisper model (~75 MB for `tiny`, ~500 MB for `small`)
 
 **General** (`cogs/help.py`)
 - `/help` lists every command & feature, grouped by category, with a link to the repository
@@ -34,7 +42,11 @@ A locally hosted Discord bot with a **built-in Monika (DDLC) personality** power
 | `/clear` | Remove every queued song (🗑️/Cancel confirmation buttons) |
 | `/shuffle` | Shuffle the queue |
 | `/loop [mode]` | Off → Single → Queue (omitting `mode` cycles) |
+| `/volume [level]` | Show or set music volume (0–200%) |
 | `/forget` | Clear the personality's memory of this conversation |
+| `/voice_command enable` / `disable` | Start/stop listening for wake words (optional `channel`, `wake_word`, `language`, `model`) |
+| `/voice_command add_command` / `list_commands` | Configure/inspect custom phrase → command mappings |
+| `/voice_command debug` | Toggle a live feed of Whisper transcriptions & match scores (optional `threshold`) |
 | `/help` | List all commands & features + link to the repository |
 
 ## Requirements

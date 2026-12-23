@@ -32,3 +32,10 @@ ollama
 
 # --- Config -----------------------------------------------------------------
 python-dotenv
+
+# --- Voice commands (optional STT/TTS) --------------------------------------
+# Used by cogs/voice_commands.py for speech-to-text and spoken confirmations.
+# discord-ext-voice-recv provides receive/PCM capture on top of discord.py 2.x.
+discord-ext-voice-recv
+faster-whisper
+gTTS

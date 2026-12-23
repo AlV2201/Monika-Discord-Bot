@@ -169,7 +169,7 @@ import importlib.util
 import sys
 
 # Every package the bot imports at runtime.
-REQUIRED = ("discord", "davey", "nacl", "yt_dlp", "ollama", "spotipy", "dotenv")
+REQUIRED = ("discord", "discord.ext.voice_recv", "davey", "nacl", "yt_dlp", "ollama", "spotipy", "dotenv")
 missing = [name for name in REQUIRED if importlib.util.find_spec(name) is None]
 if missing:
     print("missing packages: " + ", ".join(missing))
@@ -188,8 +188,13 @@ if d_version.startswith("2.7.") and not y_version.startswith("0.1."):
           " (voice would be silent)")
     sys.exit(2)
 
+for optional in ("faster_whisper", "gtts"):
+    if importlib.util.find_spec(optional) is None:
+        print(f"note: {optional} not installed (voice commands STT/TTS disabled)")
+
 print(f"discord.py {d_version}, davey {y_version},"
-      f" yt-dlp {importlib.metadata.version('yt-dlp')}")
+      f" yt-dlp {importlib.metadata.version('yt-dlp')},"
+      f" voice-recv {importlib.metadata.version('discord-ext-voice-recv')}")
 PY
   )" || rc=$?
   if [ "$rc" -eq 1 ]; then
